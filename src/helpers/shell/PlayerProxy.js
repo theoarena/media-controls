@@ -39,12 +39,22 @@ export default class PlayerProxy {
     propertiesProxy;
     /**
      * @private
-     * @type {PlayerProxyChangeListeners}
+     * @type {Map<KeysOf<PlayerProxyProperties>, Map<number, (value: any) => void>>}
      */
     changeListeners;
     /**
      * @private
      * @type {number}
+     */
+    nextListenerId;
+    /**
+     * @private
+     * @type {number | null}
+     */
+    propertiesChangedId;
+    /**
+     * @private
+     * @type {number | null}
      */
     pollSourceId;
 
@@ -67,6 +77,9 @@ export default class PlayerProxy {
         this.isPinned = false;
         this.isInvalid = true;
         this.changeListeners = new Map();
+        this.nextListenerId = 1;
+        this.propertiesChangedId = null;
+        this.pollSourceId = null;
     }
 
     /**
@@ -88,15 +101,18 @@ export default class PlayerProxy {
         this.mprisProxy = proxies[0];
         this.mprisPlayerProxy = proxies[1];
         this.propertiesProxy = proxies[2];
-        this.propertiesProxy.connectSignal("PropertiesChanged", (proxy, senderName, [, changedProperties]) => {
-            for (const [property, value] of Object.entries(changedProperties)) {
-                this.mprisPlayerProxy.set_cached_property(property, value);
-                this.callOnChangedListeners(
-                    /** @type {KeysOf<PlayerProxyProperties>} */ (property),
-                    value.recursiveUnpack(),
-                );
-            }
-        });
+        this.propertiesChangedId = this.propertiesProxy.connectSignal(
+            "PropertiesChanged",
+            (proxy, senderName, [, changedProperties]) => {
+                for (const [property, value] of Object.entries(changedProperties)) {
+                    this.mprisPlayerProxy.set_cached_property(property, value);
+                    this.callOnChangedListeners(
+                        /** @type {KeysOf<PlayerProxyProperties>} */ (property),
+                        value.recursiveUnpack(),
+                    );
+                }
+            },
+        );
         this.onChanged("Metadata", this.validatePlayer.bind(this));
         this.onChanged("Identity", this.validatePlayer.bind(this));
         this.onChanged("DesktopEntry", this.validatePlayer.bind(this));
@@ -228,7 +244,7 @@ export default class PlayerProxy {
         if (listeners == null) {
             return;
         }
-        for (const listener of listeners) {
+        for (const listener of Array.from(listeners.values())) {
             try {
                 listener(value);
             } catch (error) {
@@ -571,14 +587,13 @@ export default class PlayerProxy {
      * @returns {number}
      */
     onChanged(property, callback) {
-        const listeners = this.changeListeners.get(property);
-        let id;
+        let listeners = this.changeListeners.get(property);
         if (listeners == null) {
-            id = 0;
-            this.changeListeners.set(property, [callback]);
-        } else {
-            id = listeners.push(callback);
+            listeners = new Map();
+            this.changeListeners.set(property, listeners);
         }
+        const id = this.nextListenerId++;
+        listeners.set(id, callback);
         return id;
     }
 
@@ -594,7 +609,10 @@ export default class PlayerProxy {
         if (listeners == null) {
             return;
         }
-        listeners.splice(id, 1);
+        listeners.delete(id);
+        if (listeners.size === 0) {
+            this.changeListeners.delete(property);
+        }
     }
 
     /**
@@ -604,6 +622,12 @@ export default class PlayerProxy {
     onDestroy() {
         if (this.pollSourceId != null) {
             GLib.source_remove(this.pollSourceId);
+            this.pollSourceId = null;
         }
+        if (this.propertiesChangedId != null && this.propertiesProxy != null) {
+            this.propertiesProxy.disconnectSignal(this.propertiesChangedId);
+            this.propertiesChangedId = null;
+        }
+        this.changeListeners.clear();
     }
 }

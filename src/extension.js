@@ -13,7 +13,12 @@ import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
 import PanelButton from "./helpers/shell/PanelButton.js";
 import PlayerProxy from "./helpers/shell/PlayerProxy.js";
 import { debugLog, enumValueByIndex, errorLog } from "./utils/common.js";
-import { getAppInfoByIdAndEntry, getAppByIdAndEntry, createDbusProxy } from "./utils/shell_only.js";
+import {
+    getAppInfoByIdAndEntry,
+    getAppByIdAndEntry,
+    createDbusProxy,
+    closeSharedSoupSession,
+} from "./utils/shell_only.js";
 import {
     PlaybackStatus,
     WidgetFlags,
@@ -265,6 +270,9 @@ export default class MediaControls extends Extension {
      */
     enable() {
         this.playerProxies = new Map();
+        this._settingsSignalIds = [];
+        this._watchSignalId = null;
+        this._resource = null;
         this.initSettings();
         this.initProxies().catch(errorLog);
         this.updateMediaNotificationVisiblity();
@@ -285,14 +293,29 @@ export default class MediaControls extends Extension {
      * @returns {void}
      */
     disable() {
+        this.removePanelButton();
+        if (this.playerProxies != null) {
+            for (const player of this.playerProxies.values()) {
+                player.onDestroy();
+            }
+            this.playerProxies.clear();
+        }
         this.playerProxies = null;
+        if (this._watchSignalId != null && this.watchProxy != null) {
+            this.watchProxy.disconnectSignal(this._watchSignalId);
+            this._watchSignalId = null;
+        }
+        this.watchProxy = null;
         this.destroySettings();
         this.watchIfaceInfo = null;
         this.mprisIfaceInfo = null;
         this.mprisPlayerIfaceInfo = null;
         this.propertiesIfaceInfo = null;
-        this.watchProxy = null;
-        this.removePanelButton();
+        closeSharedSoupSession();
+        if (this._resource != null) {
+            Gio.resources_unregister(this._resource);
+            this._resource = null;
+        }
         this.updateMediaNotificationVisiblity(true);
         Main.wm.removeKeybinding("mediacontrols-show-popup-menu");
         debugLog("Disabled");
@@ -347,111 +370,114 @@ export default class MediaControls extends Extension {
         this.mouseActionScrollDown = this.settings.get_enum("mouse-action-scroll-down");
         this.cacheArt = this.settings.get_boolean("cache-art");
         this.blacklistedPlayers = this.settings.get_strv("blacklisted-players");
-        this.settings.connect("changed::label-width", () => {
+        const connectSetting = (signal, cb) => {
+            this._settingsSignalIds.push(this.settings.connect(signal, cb));
+        };
+        connectSetting("changed::label-width", () => {
             this.labelWidth = this.settings.get_uint("label-width");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL | WidgetFlags.MENU_LABELS | WidgetFlags.MENU_IMAGE);
         });
-        this.settings.connect("changed::fixed-label-width", () => {
+        connectSetting("changed::fixed-label-width", () => {
             this.isFixedLabelWidth = this.settings.get_boolean("fixed-label-width");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL | WidgetFlags.MENU_LABELS | WidgetFlags.MENU_IMAGE);
         });
-        this.settings.connect("changed::scroll-labels", () => {
+        connectSetting("changed::scroll-labels", () => {
             this.scrollLabels = this.settings.get_boolean("scroll-labels");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL | WidgetFlags.MENU_LABELS);
         });
-        this.settings.connect("changed::scroll-speed", () => {
+        connectSetting("changed::scroll-speed", () => {
             this.scrollSpeed = this.settings.get_uint("scroll-speed");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL | WidgetFlags.MENU_LABELS);
         });
-        this.settings.connect("changed::scroll-pause-time", () => {
+        connectSetting("changed::scroll-pause-time", () => {
             this.scrollPauseTime = this.settings.get_uint("scroll-pause-time") * 1000;
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL | WidgetFlags.MENU_LABELS);
         });
-        this.settings.connect("changed::hide-media-notification", () => {
+        connectSetting("changed::hide-media-notification", () => {
             this.hideMediaNotification = this.settings.get_boolean("hide-media-notification");
             this.updateMediaNotificationVisiblity();
         });
-        this.settings.connect("changed::show-track-slider", () => {
+        connectSetting("changed::show-track-slider", () => {
             this.showTrackSlider = this.settings.get_boolean("show-track-slider");
             this.panelBtn?.updateWidgets(WidgetFlags.MENU_SLIDER);
         });
-        this.settings.connect("changed::show-label", () => {
+        connectSetting("changed::show-label", () => {
             this.showLabel = this.settings.get_boolean("show-label");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL);
         });
-        this.settings.connect("changed::show-player-icon", () => {
+        connectSetting("changed::show-player-icon", () => {
             this.showPlayerIcon = this.settings.get_boolean("show-player-icon");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_ICON);
         });
-        this.settings.connect("changed::show-control-icons", () => {
+        connectSetting("changed::show-control-icons", () => {
             this.showControlIcons = this.settings.get_boolean("show-control-icons");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS);
         });
-        this.settings.connect("changed::show-control-icons-play", () => {
+        connectSetting("changed::show-control-icons-play", () => {
             this.showControlIconsPlay = this.settings.get_boolean("show-control-icons-play");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS_PLAYPAUSE);
         });
-        this.settings.connect("changed::show-control-icons-next", () => {
+        connectSetting("changed::show-control-icons-next", () => {
             this.showControlIconsNext = this.settings.get_boolean("show-control-icons-next");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS_NEXT);
         });
-        this.settings.connect("changed::show-control-icons-previous", () => {
+        connectSetting("changed::show-control-icons-previous", () => {
             this.showControlIconsPrevious = this.settings.get_boolean("show-control-icons-previous");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS_PREVIOUS);
         });
-        this.settings.connect("changed::show-control-icons-seek-forward", () => {
+        connectSetting("changed::show-control-icons-seek-forward", () => {
             this.showControlIconsSeekForward = this.settings.get_boolean("show-control-icons-seek-forward");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS_SEEK_FORWARD);
         });
-        this.settings.connect("changed::show-control-icons-seek-backward", () => {
+        connectSetting("changed::show-control-icons-seek-backward", () => {
             this.showControlIconsSeekBackward = this.settings.get_boolean("show-control-icons-seek-backward");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_CONTROLS_SEEK_BACKWARD);
         });
-        this.settings.connect("changed::colored-player-icon", () => {
+        connectSetting("changed::colored-player-icon", () => {
             this.coloredPlayerIcon = this.settings.get_boolean("colored-player-icon");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_ICON);
         });
-        this.settings.connect("changed::extension-position", () => {
+        connectSetting("changed::extension-position", () => {
             const enumIndex = this.settings.get_enum("extension-position");
             this.extensionPosition = enumValueByIndex(ExtensionPositions, enumIndex);
             this.removePanelButton();
             this.setActivePlayer();
         });
-        this.settings.connect("changed::extension-index", () => {
+        connectSetting("changed::extension-index", () => {
             this.extensionIndex = this.settings.get_uint("extension-index");
             this.removePanelButton();
             this.setActivePlayer();
         });
-        this.settings.connect("changed::elements-order", () => {
+        connectSetting("changed::elements-order", () => {
             this.elementsOrder = /** @type {ElementsOrder} */ (this.settings.get_strv("elements-order"));
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_NO_REPLACE);
         });
-        this.settings.connect("changed::labels-order", () => {
+        connectSetting("changed::labels-order", () => {
             this.labelsOrder = this.settings.get_strv("labels-order");
             this.panelBtn?.updateWidgets(WidgetFlags.PANEL_LABEL);
         });
-        this.settings.connect("changed::mouse-action-left", () => {
+        connectSetting("changed::mouse-action-left", () => {
             this.mouseActionLeft = this.settings.get_enum("mouse-action-left");
         });
-        this.settings.connect("changed::mouse-action-middle", () => {
+        connectSetting("changed::mouse-action-middle", () => {
             this.mouseActionMiddle = this.settings.get_enum("mouse-action-middle");
         });
-        this.settings.connect("changed::mouse-action-right", () => {
+        connectSetting("changed::mouse-action-right", () => {
             this.mouseActionRight = this.settings.get_enum("mouse-action-right");
         });
-        this.settings.connect("changed::mouse-action-double", () => {
+        connectSetting("changed::mouse-action-double", () => {
             this.mouseActionDouble = this.settings.get_enum("mouse-action-double");
         });
-        this.settings.connect("changed::mouse-action-scroll-up", () => {
+        connectSetting("changed::mouse-action-scroll-up", () => {
             this.mouseActionScrollUp = this.settings.get_enum("mouse-action-scroll-up");
         });
-        this.settings.connect("changed::mouse-action-scroll-down", () => {
+        connectSetting("changed::mouse-action-scroll-down", () => {
             this.mouseActionScrollDown = this.settings.get_enum("mouse-action-scroll-down");
         });
-        this.settings.connect("changed::cache-art", () => {
+        connectSetting("changed::cache-art", () => {
             this.cacheArt = this.settings.get_boolean("cache-art");
         });
-        this.settings.connect("changed::blacklisted-players", () => {
+        connectSetting("changed::blacklisted-players", () => {
             this.blacklistedPlayers = this.settings.get_strv("blacklisted-players");
             for (const playerProxy of this.playerProxies.values()) {
                 if (this.isPlayerBlacklisted(playerProxy.identity, playerProxy.desktopEntry)) {
@@ -469,7 +495,8 @@ export default class MediaControls extends Extension {
     async initProxies() {
         // Load gresource for accessing D-Bus XML files
         const resourcePath = GLib.build_filenamev([this.path, "org.gnome.shell.extensions.mediacontrols.gresource"]);
-        Gio.resources_register(Gio.resource_load(resourcePath));
+        this._resource = Gio.resource_load(resourcePath);
+        Gio.resources_register(this._resource);
 
         const mprisXmlFile = Gio.File.new_for_uri(
             "resource:///org/gnome/shell/extensions/mediacontrols/dbus/mprisNode.xml",
@@ -525,16 +552,19 @@ export default class MediaControls extends Extension {
         if (this.watchProxy == null) {
             return false;
         }
-        this.watchProxy.connectSignal("NameOwnerChanged", (proxy, senderName, [busName, oldOwner, newOwner]) => {
-            if (busName.startsWith(MPRIS_IFACE_NAME) === false) {
-                return;
-            }
-            if (newOwner === "") {
-                this.removePlayer(busName);
-            } else if (oldOwner === "") {
-                this.addPlayer(busName);
-            }
-        });
+        this._watchSignalId = this.watchProxy.connectSignal(
+            "NameOwnerChanged",
+            (proxy, senderName, [busName, oldOwner, newOwner]) => {
+                if (busName.startsWith(MPRIS_IFACE_NAME) === false) {
+                    return;
+                }
+                if (newOwner === "") {
+                    this.removePlayer(busName);
+                } else if (oldOwner === "") {
+                    this.addPlayer(busName);
+                }
+            },
+        );
         return true;
     }
 
@@ -756,6 +786,12 @@ export default class MediaControls extends Extension {
      * @returns {void}
      */
     destroySettings() {
+        if (this.settings != null && this._settingsSignalIds != null) {
+            for (const id of this._settingsSignalIds) {
+                this.settings.disconnect(id);
+            }
+        }
+        this._settingsSignalIds = [];
         this.settings = null;
         this.labelWidth = null;
         this.hideMediaNotification = null;

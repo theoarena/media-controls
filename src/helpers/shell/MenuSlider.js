@@ -1,4 +1,5 @@
 import Clutter from "gi://Clutter";
+import GLib from "gi://GLib";
 import GObject from "gi://GObject";
 import St from "gi://St";
 import * as Slider from "resource:///org/gnome/shell/ui/slider.js";
@@ -57,6 +58,8 @@ class MenuSlider extends St.BoxLayout {
     constructor() {
         super({ vertical: true });
         this.rate = 1.0;
+        this.elapsedTimerId = null;
+        this._isDestroyed = false;
         this.slider = new Slider.Slider(0);
         this.textBox = new St.BoxLayout();
         this.elapsedLabel = new St.Label({
@@ -75,6 +78,7 @@ class MenuSlider extends St.BoxLayout {
             () => {
                 if (this.transition.is_playing() && this.disabled === false) {
                     this.transition.pause();
+                    this.stopElapsedTimer();
                     this.dragPaused = true;
                 }
                 return Clutter.EVENT_PROPAGATE;
@@ -82,10 +86,12 @@ class MenuSlider extends St.BoxLayout {
             "drag-end",
             () => {
                 const ms = this.slider.value * this.transition.duration;
+                this.elapsedLabel.text = msToHHMMSS(ms * this.rate);
                 this.emit("seeked", Math.floor(ms * 1000));
-                if (this.dragPaused && this.get_stage() != null) {
+                if (this.dragPaused && !this._isDestroyed && this.is_mapped() && this.get_stage() != null) {
                     this.transition.advance(ms);
                     this.transition.start();
+                    this.startElapsedTimer();
                     this.dragPaused = false;
                 }
                 return Clutter.EVENT_PROPAGATE;
@@ -114,14 +120,6 @@ class MenuSlider extends St.BoxLayout {
             }),
         });
 
-        this.transition.connectObject(
-            "marker-reached",
-            (_, name) => {
-                this.elapsedLabel.text = name;
-            },
-            this,
-        );
-
         this.textBox.add_child(this.elapsedLabel);
         this.textBox.add_child(this.durationLabel);
         this.add_child(this.textBox);
@@ -130,6 +128,11 @@ class MenuSlider extends St.BoxLayout {
         this.transition.pause();
         this.slider.add_transition("progress", this.transition);
 
+        this.connect("notify::mapped", () => {
+            if (!this.is_mapped()) {
+                this.pauseTransition();
+            }
+        });
         // Use regular destroy signal connection instead of vfunc_destroy
         this.connect("destroy", this.onDestroy.bind(this));
         this.setDisabled(true);
@@ -168,8 +171,10 @@ class MenuSlider extends St.BoxLayout {
     setPosition(position) {
         position = position / 1000;
         this.elapsedLabel.text = msToHHMMSS(position);
-        this.slider.value = position / this.rate / this.transition.duration;
-        this.transition.advance(position / this.rate);
+        const adjustedPos = position / this.rate;
+        const duration = this.transition.duration;
+        this.slider.value = duration > 0 ? Math.max(0, Math.min(1, adjustedPos / duration)) : 0;
+        this.transition.advance(adjustedPos);
     }
 
     /**
@@ -181,9 +186,8 @@ class MenuSlider extends St.BoxLayout {
         length = length / 1000;
         this.durationLabel.text = msToHHMMSS(length);
         this.slider.value = 0;
-        this.transition.set_duration(length / this.rate);
+        this.transition.set_duration(Math.max(1, length / this.rate));
         this.transition.rewind();
-        this.updateMarkers();
     }
 
     /**
@@ -191,6 +195,7 @@ class MenuSlider extends St.BoxLayout {
      * @returns {void}
      */
     pauseTransition() {
+        this.stopElapsedTimer();
         if (this.disabled === false) {
             this.transition.pause();
         }
@@ -201,9 +206,11 @@ class MenuSlider extends St.BoxLayout {
      * @returns {void}
      */
     resumeTransition() {
-        if (this.disabled === false && this.get_stage() != null) {
-            this.transition.start();
+        if (this._isDestroyed || this.disabled !== false || !this.is_mapped() || this.get_stage() == null) {
+            return;
         }
+        this.transition.start();
+        this.startElapsedTimer();
     }
 
     /**
@@ -216,13 +223,12 @@ class MenuSlider extends St.BoxLayout {
         this.slider.reactive = !disabled;
         this.opacity = disabled ? 127 : 255;
         if (disabled) {
+            this.stopElapsedTimer();
             this.durationLabel.text = "00:00";
             this.elapsedLabel.text = "00:00";
             this.transition.set_duration(1);
             this.transition.stop();
             this.slider.value = 0;
-        } else {
-            this.updateMarkers();
         }
     }
 
@@ -230,16 +236,27 @@ class MenuSlider extends St.BoxLayout {
      * @private
      * @returns {void}
      */
-    updateMarkers() {
-        const noOfSecs = Math.floor(this.transition.duration / (1000 / this.rate));
-        const markers = this.transition.list_markers(-1);
-        for (const marker of markers) {
-            this.transition.remove_marker(marker);
-        }
-        for (let i = 0; i <= noOfSecs; i++) {
-            const ms = i * 1000;
-            const elapsedText = msToHHMMSS(ms);
-            this.transition.add_marker_at_time(elapsedText, ms / this.rate);
+    startElapsedTimer() {
+        this.stopElapsedTimer();
+        this.elapsedTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+            if (this._isDestroyed || this.disabled || !this.is_mapped() || !this.transition?.is_playing()) {
+                this.elapsedTimerId = null;
+                return GLib.SOURCE_REMOVE;
+            }
+            const elapsedMs = this.transition.get_elapsed_time() * this.rate;
+            this.elapsedLabel.text = msToHHMMSS(elapsedMs);
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    /**
+     * @private
+     * @returns {void}
+     */
+    stopElapsedTimer() {
+        if (this.elapsedTimerId != null) {
+            GLib.source_remove(this.elapsedTimerId);
+            this.elapsedTimerId = null;
         }
     }
 
@@ -248,13 +265,19 @@ class MenuSlider extends St.BoxLayout {
      * @returns {void}
      */
     onDestroy() {
+        this._isDestroyed = true;
+        this.stopElapsedTimer();
+
         // Disconnect all signals connected with this as owner
         if (this.slider && typeof this.slider.disconnectObject === "function") {
             this.slider.disconnectObject(this);
         }
 
-        if (this.transition && typeof this.transition.disconnectObject === "function") {
-            this.transition.disconnectObject(this);
+        if (this.transition) {
+            this.transition.stop();
+            if (typeof this.transition.disconnectObject === "function") {
+                this.transition.disconnectObject(this);
+            }
         }
 
         // Clean up resources

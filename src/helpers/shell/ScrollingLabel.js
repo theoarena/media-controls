@@ -102,8 +102,12 @@ class ScrollingLabel extends St.ScrollView {
         this.onShowChangedId = null;
         this.onAdjustmentChangedId = null;
         this.onMappedId = null;
+        this.onNotifyMappedId = null;
+        this.onVisibilityMappedId = null;
+        this.transitionCompletedId = null;
         this.initialPauseTimerId = null;
         this.cyclePauseTimerId = null;
+        this._isDestroyed = false;
         this.scrollSpeed = scrollSpeed / 100;
         this.box = new St.BoxLayout({
             xExpand: true,
@@ -115,8 +119,28 @@ class ScrollingLabel extends St.ScrollView {
             xAlign: Clutter.ActorAlign.START,
         });
         this.onShowChangedId = this.label.connect("show", this.onShowChanged.bind(this));
+        this.onVisibilityMappedId = this.connect("notify::mapped", this._onMappedChanged.bind(this));
         this.box.add_child(this.label);
         this.add_child(this.box);
+    }
+
+    /**
+     * @private
+     * @returns {void}
+     */
+    _onMappedChanged() {
+        if (this._isDestroyed) {
+            return;
+        }
+        if (!this.is_mapped() || this.get_stage() == null) {
+            this.transition?.pause();
+            if (this.cyclePauseTimerId != null) {
+                GLib.source_remove(this.cyclePauseTimerId);
+                this.cyclePauseTimerId = null;
+            }
+        } else if (!this.initPaused && this.transition && !this.transition.is_playing() && this.initialPauseTimerId == null) {
+            this.transition.start();
+        }
     }
 
     /**
@@ -124,8 +148,12 @@ class ScrollingLabel extends St.ScrollView {
      * @returns {void}
      */
     pauseScrolling() {
-        this.transition?.pause();
         this.initPaused = true;
+        this.transition?.pause();
+        if (this.cyclePauseTimerId != null) {
+            GLib.source_remove(this.cyclePauseTimerId);
+            this.cyclePauseTimerId = null;
+        }
     }
 
     /**
@@ -133,8 +161,13 @@ class ScrollingLabel extends St.ScrollView {
      * @returns {void}
      */
     resumeScrolling() {
-        this.transition?.start();
         this.initPaused = false;
+        if (this._isDestroyed || !this.is_mapped() || this.get_stage() == null) {
+            return;
+        }
+        if (this.transition && !this.transition.is_playing() && this.initialPauseTimerId == null && this.cyclePauseTimerId == null) {
+            this.transition.start();
+        }
     }
 
     /**
@@ -142,8 +175,18 @@ class ScrollingLabel extends St.ScrollView {
      * @returns {void}
      */
     destroy() {
+        if (this._isDestroyed) {
+            return;
+        }
+        this._isDestroyed = true;
+
         // Stop and remove any active transitions before destroying
         if (this.transition) {
+            if (this.transitionCompletedId != null) {
+                this.transition.disconnect(this.transitionCompletedId);
+                this.transitionCompletedId = null;
+            }
+            this.transition.stop();
             const adjustment = this.get_hadjustment();
             if (adjustment) {
                 adjustment.remove_transition("scroll");
@@ -169,7 +212,17 @@ class ScrollingLabel extends St.ScrollView {
             this.label.disconnect(this.onMappedId);
             this.onMappedId = null;
         }
-        
+
+        if (this.onNotifyMappedId != null) {
+            this.disconnect(this.onNotifyMappedId);
+            this.onNotifyMappedId = null;
+        }
+
+        if (this.onVisibilityMappedId != null) {
+            this.disconnect(this.onVisibilityMappedId);
+            this.onVisibilityMappedId = null;
+        }
+
         if (this.initialPauseTimerId != null) {
             GLib.source_remove(this.initialPauseTimerId);
             this.initialPauseTimerId = null;
@@ -179,7 +232,7 @@ class ScrollingLabel extends St.ScrollView {
             GLib.source_remove(this.cyclePauseTimerId);
             this.cyclePauseTimerId = null;
         }
-        
+
         super.destroy();
     }
 
@@ -212,16 +265,23 @@ class ScrollingLabel extends St.ScrollView {
      * @returns {void}
      */
     onAdjustmentChanged(adjustment, origText) {
-        if (adjustment.upper <= adjustment.pageSize) {
+        if (this._isDestroyed || adjustment.upper <= adjustment.pageSize) {
             return;
         }
 
         // Check if we're on stage before creating animation
         if (!this.is_mapped() || this.get_stage() == null) {
+            if (this.onNotifyMappedId != null) {
+                this.disconnect(this.onNotifyMappedId);
+                this.onNotifyMappedId = null;
+            }
             // Wait until we're on stage before creating the animation
-            const mappedId = this.connect("notify::mapped", () => {
-                if (this.is_mapped() && this.get_stage() != null) {
-                    this.disconnect(mappedId);
+            this.onNotifyMappedId = this.connect("notify::mapped", () => {
+                if (!this._isDestroyed && this.is_mapped() && this.get_stage() != null) {
+                    if (this.onNotifyMappedId != null) {
+                        this.disconnect(this.onNotifyMappedId);
+                        this.onNotifyMappedId = null;
+                    }
                     this.createScrollAnimation(adjustment, origText);
                 }
             });
@@ -238,8 +298,17 @@ class ScrollingLabel extends St.ScrollView {
      * @returns {void}
      */
     createScrollAnimation(adjustment, origText) {
+        if (this._isDestroyed || !this.is_mapped() || this.get_stage() == null) {
+            return;
+        }
+
         // Remove any existing transition first
         if (this.transition) {
+            if (this.transitionCompletedId != null) {
+                this.transition.disconnect(this.transitionCompletedId);
+                this.transitionCompletedId = null;
+            }
+            this.transition.stop();
             adjustment.remove_transition("scroll");
             this.transition = null;
         }
@@ -252,13 +321,20 @@ class ScrollingLabel extends St.ScrollView {
             this.cyclePauseTimerId = null;
         }
 
+        if (this.scrollSpeed <= 0) {
+            return;
+        }
+        const duration = (adjustment.upper - adjustment.value) / this.scrollSpeed;
+        if (!Number.isFinite(duration) || duration <= 0) {
+            return;
+        }
+
         const initial = new GObject.Value();
         initial.init(GObject.TYPE_INT);
         initial.set_int(adjustment.value);
         const final = new GObject.Value();
         final.init(GObject.TYPE_INT);
         final.set_int(adjustment.upper);
-        const duration = (adjustment.upper - adjustment.value) / this.scrollSpeed;
         const pspec = adjustment.find_property("value");
         const interval = new Clutter.Interval({
             valueType: pspec.value_type,
@@ -281,16 +357,19 @@ class ScrollingLabel extends St.ScrollView {
             this.onAdjustmentChangedId = null;
         }
 
-        this.transition.connect("completed", () => {
+        this.transitionCompletedId = this.transition.connect("completed", () => {
+            if (this._isDestroyed || !this.transition || !this.is_mapped() || this.get_stage() == null) {
+                return;
+            }
             this.transition.rewind(); // Snap back to 0
-            
+
             if (this.scrollPauseTime > 0) {
                 if (this.cyclePauseTimerId != null) {
                     GLib.source_remove(this.cyclePauseTimerId);
                 }
                 this.cyclePauseTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.scrollPauseTime, () => {
                     this.cyclePauseTimerId = null;
-                    if (!this.initPaused) {
+                    if (!this._isDestroyed && !this.initPaused && this.transition && this.is_mapped() && this.get_stage() != null) {
                         this.transition.start();
                     }
                     return GLib.SOURCE_REMOVE;
@@ -305,6 +384,9 @@ class ScrollingLabel extends St.ScrollView {
         if (this.scrollPauseTime > 0) {
             this.initialPauseTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this.scrollPauseTime, () => {
                 this.initialPauseTimerId = null;
+                if (this._isDestroyed || !this.transition || !this.is_mapped() || this.get_stage() == null) {
+                    return GLib.SOURCE_REMOVE;
+                }
                 adjustment.add_transition("scroll", this.transition);
                 if (this.initPaused) {
                     this.transition.pause();

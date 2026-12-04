@@ -171,12 +171,60 @@ class PanelButton extends PanelMenu.Button {
         this.extension = extension;
         this.changeListenerIds = new Map();
         this.doubleTapSourceId = null;
+        this.disconnectSeeked = null;
+        this._lastArtKey = null;
+        this._lastArtWidth = null;
+        this._menuImageDirty = false;
+        this._menuOpenStateId = this.menu.connect("open-state-changed", (_menu, isOpen) => {
+            this.onMenuOpenStateChanged(isOpen);
+        });
         this.updateWidgets(WidgetFlags.ALL);
         this.addProxyListeners();
         this.initActions();
         // @ts-expect-error
         this.menu.box.add_style_class_name("popup-menu-container");
         this.connect("destroy", this.onDestroy.bind(this));
+    }
+
+    /**
+     * @private
+     * @param {boolean} isOpen
+     * @returns {void}
+     */
+    onMenuOpenStateChanged(isOpen) {
+        if (this.playerProxy == null) {
+            return;
+        }
+        if (isOpen) {
+            if (this._menuImageDirty) {
+                this._menuImageDirty = false;
+                this.addMenuImage().catch(errorLog);
+            }
+            if (this.playerProxy.playbackStatus === PlaybackStatus.PLAYING) {
+                this.menuLabelTitle?.resumeScrolling();
+                this.menuLabelSubtitle?.resumeScrolling();
+                if (this.menuSlider != null) {
+                    const proxy = this.playerProxy;
+                    proxy.position
+                        .then((position) => {
+                            if (this.playerProxy !== proxy || !this.menu?.isOpen || this.menuSlider == null) {
+                                return;
+                            }
+                            if (position != null) {
+                                this.menuSlider.setPosition(position);
+                            }
+                            if (this.playerProxy.playbackStatus === PlaybackStatus.PLAYING) {
+                                this.menuSlider.resumeTransition();
+                            }
+                        })
+                        .catch(errorLog);
+                }
+            }
+        } else {
+            this.menuLabelTitle?.pauseScrolling();
+            this.menuLabelSubtitle?.pauseScrolling();
+            this.menuSlider?.pauseTransition();
+        }
     }
 
     /**
@@ -476,6 +524,9 @@ class PanelButton extends PanelMenu.Button {
      * @returns {Promise<void>}
      */
     async addMenuImage() {
+        if (this.playerProxy == null || this.menuBox == null) {
+            return;
+        }
         if (this.menuImage == null) {
             this.menuImage = new St.Icon({
                 xExpand: false,
@@ -483,10 +534,34 @@ class PanelButton extends PanelMenu.Button {
                 xAlign: Clutter.ActorAlign.CENTER,
             });
         }
+        const width = this.getMenuItemWidth();
+        if (this.menuImage.get_parent() == null) {
+            this.menuImage.gicon = Gio.ThemedIcon.new("audio-x-generic-symbolic");
+            this.menuImage.width = width;
+            this.menuImage.height = width;
+            this.menuImage.iconSize = width;
+            this.menuBox.insert_child_above(this.menuImage, this.menuPlayers);
+            debugLog("Added menu image");
+        }
+        const metadata = this.playerProxy.metadata ?? {};
+        const artUrl = metadata["mpris:artUrl"] ?? null;
+        const trackUrl = metadata["xesam:url"] ?? null;
+        const artKey = `${artUrl ?? ""}|${trackUrl ?? ""}`;
+        if (this._lastArtKey === artKey && this._lastArtWidth === width) {
+            return;
+        }
+        if (!this.menu?.isOpen) {
+            this._menuImageDirty = true;
+            return;
+        }
+        const proxy = this.playerProxy;
         let artSet = false;
-        let stream = await getImage(this.playerProxy.metadata["mpris:artUrl"]);
-        if (stream == null && this.playerProxy.metadata["xesam:url"] != null) {
-            const trackUri = GLib.uri_parse(this.playerProxy.metadata["xesam:url"], GLib.UriFlags.NONE);
+        let stream = await getImage(artUrl, this.extension.cacheArt);
+        if (this.playerProxy !== proxy || this.menuImage == null) {
+            return;
+        }
+        if (stream == null && trackUrl != null) {
+            const trackUri = GLib.uri_parse(trackUrl, GLib.UriFlags.NONE);
             if (trackUri != null && trackUri.get_scheme() === "file") {
                 const file = Gio.File.new_for_uri(trackUri.to_string());
                 const info = await file
@@ -497,22 +572,30 @@ class PanelButton extends PanelMenu.Button {
                         null,
                     )
                     .catch(errorLog);
+                if (this.playerProxy !== proxy || this.menuImage == null) {
+                    return;
+                }
                 if (info != null) {
                     const path = info.get_attribute_byte_string(Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH);
                     if (path == null) {
                         this.menuImage.gicon = info.get_icon();
                     } else {
                         const thumb = Gio.File.new_for_path(path);
-                        stream = await getImage(thumb.get_uri());
+                        stream = await getImage(thumb.get_uri(), this.extension.cacheArt);
+                        if (this.playerProxy !== proxy || this.menuImage == null) {
+                            return;
+                        }
                     }
                 }
             }
         }
-        const width = this.getMenuItemWidth();
         if (stream != null) {
             /** @type {Promise<GdkPixbuf.Pixbuf>} */
             const pixbufPromise = /** @type {any} */ (GdkPixbuf.Pixbuf.new_from_stream_async(stream, null));
             const pixbuf = await pixbufPromise.catch(errorLog);
+            if (this.playerProxy !== proxy || this.menuImage == null) {
+                return;
+            }
             if (pixbuf != null) {
                 const aspectRatio = pixbuf.width / pixbuf.height;
                 const height = width / aspectRatio;
@@ -536,10 +619,8 @@ class PanelButton extends PanelMenu.Button {
             this.menuImage.height = width;
             this.menuImage.iconSize = width;
         }
-        if (this.menuImage.get_parent() == null) {
-            this.menuBox.insert_child_above(this.menuImage, this.menuPlayers);
-            debugLog("Added menu image");
-        }
+        this._lastArtKey = artKey;
+        this._lastArtWidth = width;
     }
 
     /**
@@ -561,10 +642,11 @@ class PanelButton extends PanelMenu.Button {
             this.menuLabelSubtitle.destroy();
         }
         const width = this.getMenuItemWidth();
+        const shouldInitPaused = !this.menu?.isOpen || this.playerProxy.playbackStatus !== PlaybackStatus.PLAYING;
         this.menuLabelTitle = new ScrollingLabel({
             text: this.playerProxy.metadata["xesam:title"],
             isScrolling: this.extension.scrollLabels,
-            initPaused: this.playerProxy.playbackStatus !== PlaybackStatus.PLAYING,
+            initPaused: shouldInitPaused,
             width,
             scrollSpeed: this.extension.scrollSpeed,
         });
@@ -573,7 +655,7 @@ class PanelButton extends PanelMenu.Button {
         this.menuLabelSubtitle = new ScrollingLabel({
             text: albumText === "" ? artistText : `${artistText} / ${albumText}`,
             isScrolling: this.extension.scrollLabels,
-            initPaused: this.playerProxy.playbackStatus !== PlaybackStatus.PLAYING,
+            initPaused: shouldInitPaused,
             direction: Clutter.TimelineDirection.BACKWARD,
             width,
             scrollSpeed: this.extension.scrollSpeed,
@@ -594,19 +676,28 @@ class PanelButton extends PanelMenu.Button {
      * @returns {Promise<void>}
      */
     async addMenuSlider() {
-        const position = await this.playerProxy.position.catch(errorLog);
-        const length = this.playerProxy.metadata["mpris:length"];
+        if (this.playerProxy == null || this.menuBox == null) {
+            return;
+        }
+        const proxy = this.playerProxy;
+        const position = await proxy.position.catch(errorLog);
+        if (this.playerProxy !== proxy || this.menuBox == null) {
+            return;
+        }
+        const length = this.playerProxy.metadata?.["mpris:length"];
         const rate = this.playerProxy.rate;
         if (this.menuSlider == null) {
             this.menuSlider = new MenuSlider();
             this.menuSlider.connect("seeked", (_, position) => {
-                this.playerProxy.setPosition(this.playerProxy.metadata["mpris:trackid"], position);
+                if (this.playerProxy != null) {
+                    this.playerProxy.setPosition(this.playerProxy.metadata["mpris:trackid"], position);
+                }
             });
         }
         if (position != null && length != null && length > 0) {
             this.menuSlider.setDisabled(false);
             this.menuSlider.updateSlider(position, length, rate);
-            if (this.playerProxy.playbackStatus === PlaybackStatus.PLAYING) {
+            if (this.menu?.isOpen && this.playerProxy.playbackStatus === PlaybackStatus.PLAYING) {
                 this.menuSlider.resumeTransition();
             } else {
                 this.menuSlider.pauseTransition();
@@ -730,6 +821,7 @@ class PanelButton extends PanelMenu.Button {
         const oldIcon = find_child_by_name(this.menuControls, options.name);
         if (oldIcon?.get_parent() === this.menuControls) {
             this.menuControls.replace_child(oldIcon, icon);
+            oldIcon.destroy();
         } else {
             this.menuControls.insert_child_at_index(icon, options.menuProps.index);
         }
@@ -749,8 +841,11 @@ class PanelButton extends PanelMenu.Button {
             styleClass: `system-status-icon no-margin ${coloredClass}`,
         });
         if (this.buttonIcon?.get_parent() === this.buttonBox) {
-            this.buttonBox.replace_child(this.buttonIcon, icon);
+            const oldIcon = this.buttonIcon;
+            this.buttonBox.replace_child(oldIcon, icon);
+            oldIcon.destroy();
         } else {
+            this.buttonIcon?.destroy();
             this.buttonBox.insert_child_at_index(icon, index);
             debugLog("Added icon");
         }
@@ -773,8 +868,11 @@ class PanelButton extends PanelMenu.Button {
             scrollPauseTime: this.extension.scrollPauseTime,
         });
         if (this.buttonLabel?.get_parent() === this.buttonBox) {
-            this.buttonBox.replace_child(this.buttonLabel, label);
+            const oldLabel = this.buttonLabel;
+            this.buttonBox.replace_child(oldLabel, label);
+            oldLabel.destroy();
         } else {
+            this.buttonLabel?.destroy();
             this.buttonBox.insert_child_at_index(label, index);
             debugLog("Added label");
         }
@@ -914,6 +1012,7 @@ class PanelButton extends PanelMenu.Button {
         const oldIcon = find_child_by_name(this.buttonControls, options.name);
         if (oldIcon != null) {
             this.buttonControls.replace_child(oldIcon, icon);
+            oldIcon.destroy();
         } else {
             this.buttonControls.insert_child_at_index(icon, options.panelProps.index);
         }
@@ -981,14 +1080,16 @@ class PanelButton extends PanelMenu.Button {
             this.updateWidgets(WidgetFlags.PANEL_CONTROLS_PLAYPAUSE | WidgetFlags.MENU_CONTROLS_PLAYPAUSE);
             if (this.playerProxy.playbackStatus !== PlaybackStatus.PLAYING) {
                 this.buttonLabel?.pauseScrolling();
-                this.menuLabelTitle.pauseScrolling();
-                this.menuLabelSubtitle.pauseScrolling();
+                this.menuLabelTitle?.pauseScrolling();
+                this.menuLabelSubtitle?.pauseScrolling();
                 this.menuSlider?.pauseTransition();
             } else {
                 this.buttonLabel?.resumeScrolling();
-                this.menuLabelTitle.resumeScrolling();
-                this.menuLabelSubtitle.resumeScrolling();
-                this.menuSlider?.resumeTransition();
+                if (this.menu?.isOpen) {
+                    this.menuLabelTitle?.resumeScrolling();
+                    this.menuLabelSubtitle?.resumeScrolling();
+                    this.menuSlider?.resumeTransition();
+                }
             }
         });
         this.addProxyListener("CanPlay", () => {
@@ -1021,7 +1122,7 @@ class PanelButton extends PanelMenu.Button {
         this.addProxyListener("Rate", () => {
             this.menuSlider?.setRate(this.playerProxy.rate);
         });
-        this.playerProxy.onSeeked((position) => {
+        this.disconnectSeeked = this.playerProxy.onSeeked((position) => {
             this.menuSlider?.setPosition(position);
         });
     }
@@ -1031,8 +1132,15 @@ class PanelButton extends PanelMenu.Button {
      * @returns {void}
      */
     removeProxyListeners() {
-        for (const [property, id] of this.changeListenerIds.entries()) {
-            this.playerProxy.removeListener(property, id);
+        if (this.playerProxy != null) {
+            for (const [property, id] of this.changeListenerIds.entries()) {
+                this.playerProxy.removeListener(property, id);
+            }
+        }
+        this.changeListenerIds.clear();
+        if (this.disconnectSeeked != null) {
+            this.disconnectSeeked();
+            this.disconnectSeeked = null;
         }
     }
 
@@ -1191,8 +1299,15 @@ class PanelButton extends PanelMenu.Button {
      * @returns {void}
      */
     onDestroy() {
+        if (this._menuOpenStateId != null && this.menu != null) {
+            this.menu.disconnect(this._menuOpenStateId);
+            this._menuOpenStateId = null;
+        }
         this.removeProxyListeners();
         this.playerProxy = null;
+        this.menuSlider?.destroy();
+        this.menuLabelTitle?.destroy();
+        this.menuLabelSubtitle?.destroy();
         // Null out references to child widgets before parent destroys them
         this.menuSlider = null;
         this.menuPlayers = null;
@@ -1218,6 +1333,9 @@ class PanelButton extends PanelMenu.Button {
         this.menuPlayerIcons = null;
         this.menuLabelTitle = null;
         this.menuLabelSubtitle = null;
+        this._lastArtKey = null;
+        this._lastArtWidth = null;
+        this._menuImageDirty = false;
         if (this.doubleTapSourceId != null) {
             GLib.source_remove(this.doubleTapSourceId);
             this.doubleTapSourceId = null;

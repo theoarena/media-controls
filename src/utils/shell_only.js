@@ -88,73 +88,96 @@ export const getAppByIdAndEntry = (id, entry) => {
     return null;
 };
 
+let sharedSoupSession = null;
+
+function getSharedSoupSession() {
+    if (sharedSoupSession == null) {
+        sharedSoupSession = new Soup.Session();
+    }
+    return sharedSoupSession;
+}
+
+export const closeSharedSoupSession = () => {
+    if (sharedSoupSession != null) {
+        sharedSoupSession.abort();
+        sharedSoupSession = null;
+    }
+};
+
 /**
  * @param {string} url
- * @returns {Promise<Gio.InputStream>}
+ * @param {boolean} [cacheArt=true]
+ * @returns {Promise<Gio.InputStream | null>}
  */
-export const getImage = async (url) => {
+export const getImage = async (url, cacheArt = true) => {
     if (url == null || url == "") {
         return null;
     }
-    const encoder = new TextEncoder();
-    const urlBytes = encoder.encode(url);
-    const encodedUrl = GLib.base64_encode(urlBytes);
-    const path = GLib.build_filenamev([GLib.get_user_cache_dir(), "mediacontrols@cliffniff.github.com", encodedUrl]);
-    const exitCode = GLib.mkdir_with_parents(GLib.path_get_dirname(path), 493);
-    if (exitCode === -1) {
-        errorLog(`Failed to create cache directory: ${path}`);
-        return null;
-    }
-    const file = Gio.File.new_for_path(path);
-    if (file.query_exists(null)) {
-        const stream = await file.read_async(null, null).catch(errorLog);
-        if (stream == null) {
-            errorLog(`Failed to load image from cache: ${encodedUrl}`);
+    let cacheFile = null;
+    let encodedUrl = null;
+    if (cacheArt) {
+        const encoder = new TextEncoder();
+        const urlBytes = encoder.encode(url);
+        encodedUrl = GLib.base64_encode(urlBytes);
+        const path = GLib.build_filenamev([GLib.get_user_cache_dir(), "mediacontrols@cliffniff.github.com", encodedUrl]);
+        const exitCode = GLib.mkdir_with_parents(GLib.path_get_dirname(path), 493);
+        if (exitCode === -1) {
+            errorLog(`Failed to create cache directory: ${path}`);
             return null;
         }
-        return stream;
-    } else {
-        const uri = GLib.Uri.parse(url, GLib.UriFlags.NONE);
-        if (uri == null) {
-            return null;
-        }
-        const scheme = uri.get_scheme();
-        if (scheme === "file") {
-            const file = Gio.File.new_for_uri(uri.to_string());
-            if (file.query_exists(null) === false) {
-                return null;
-            }
-            const stream = await file.read_async(null, null).catch(errorLog);
+        cacheFile = Gio.File.new_for_path(path);
+        if (cacheFile.query_exists(null)) {
+            const stream = await cacheFile.read_async(null, null).catch(errorLog);
             if (stream == null) {
-                errorLog(`Failed to load local image: ${encodedUrl}`);
+                errorLog(`Failed to load image from cache: ${encodedUrl}`);
                 return null;
             }
             return stream;
-        } else if (scheme === "http" || scheme === "https") {
-            const session = new Soup.Session();
-            const message = new Soup.Message({ method: "GET", uri });
-            const bytes = await session.send_and_read_async(message, null, null).catch(errorLog);
-            if (bytes == null) {
-                errorLog(`Failed to load image: ${url}`);
-                return null;
-            }
+        }
+    }
+    const uri = GLib.Uri.parse(url, GLib.UriFlags.NONE);
+    if (uri == null) {
+        return null;
+    }
+    const scheme = uri.get_scheme();
+    if (scheme === "file") {
+        const file = Gio.File.new_for_uri(uri.to_string());
+        if (file.query_exists(null) === false) {
+            return null;
+        }
+        const stream = await file.read_async(null, null).catch(errorLog);
+        if (stream == null) {
+            errorLog(`Failed to load local image: ${url}`);
+            return null;
+        }
+        return stream;
+    } else if (scheme === "http" || scheme === "https") {
+        const session = getSharedSoupSession();
+        const message = new Soup.Message({ method: "GET", uri });
+        const bytes = await session.send_and_read_async(message, null, null).catch(errorLog);
+        if (bytes == null) {
+            errorLog(`Failed to load image: ${url}`);
+            return null;
+        }
+        if (cacheArt && cacheFile != null) {
             // @ts-expect-error Types are wrong
-            const resultPromise = file.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.NONE, null);
+            const resultPromise = cacheFile.replace_contents_bytes_async(bytes, null, false, Gio.FileCreateFlags.NONE, null);
             const result = await resultPromise.catch(errorLog);
             if (result?.[0] === false) {
                 errorLog(`Failed to cache image: ${url}`);
                 return null;
             }
-            const stream = await file.read_async(null, null).catch(errorLog);
+            const stream = await cacheFile.read_async(null, null).catch(errorLog);
             if (stream == null) {
                 errorLog(`Failed to load cached image: ${url}`);
                 return null;
             }
             return stream;
-        } else {
-            errorLog(`Invalid scheme: ${scheme}`);
-            return null;
         }
+        return Gio.MemoryInputStream.new_from_bytes(bytes);
+    } else {
+        errorLog(`Invalid scheme: ${scheme}`);
+        return null;
     }
 };
 
